@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+#
+# ds2-build — compile a DSTwo homebrew plugin (.plg) from source using ds2sdk.
+#
+# Usage:
+#   ds2-build -o <name> <src1.c> [src2.c src3.S ...]
+#
+# Produces <name>.plg (and <name>.elf for debugging) in the current directory.
+# Run this inside the ds2sdk container with your project mounted at /work.
+#
+# Honors env overrides: DS2SDK, CROSS, CFLAGS_EXTRA, OPT.
+set -euo pipefail
+
+DS2SDK="${DS2SDK:-/opt/ds2sdk}"
+CROSS="${CROSS:-mipsel-unknown-elf-}"
+OPT="${OPT:--O2}"
+
+CC="${CROSS}gcc"
+OBJCOPY="${CROSS}objcopy"
+OBJDUMP="${CROSS}objdump"
+NM="${CROSS}nm"
+
+# Canonical ds2sdk flags. -mabi=32/-EL are the mipsel-linux-gnu defaults but
+# are spelled out for clarity. -msoft-float matches the prebuilt libds2*.a (no FPU).
+CFLAGS="-mips32 -mabi=32 -EL ${OPT} -mno-abicalls -fno-pic -fno-builtin \
+-fno-exceptions -ffunction-sections -mlong-calls -fomit-frame-pointer \
+-msoft-float -G 4 ${CFLAGS_EXTRA:-}"
+
+INC="-I${DS2SDK}/include -I${DS2SDK}/libsrc/fs -I${DS2SDK}/libsrc/console -I${DS2SDK}/libsrc/key"
+LINKS="${DS2SDK}/specs/link.xn"
+STARTS="${DS2SDK}/specs/start.S"
+# Link order matters: support lib, then HAL, then libc/libm/libgcc (as in the
+# stock example/Makefile). The SDK provides its own printf/allocator, which win
+# by link order; newlib supplies string/ctype/format helpers, and -lnosys
+# satisfies newlib's syscall stubs (_sbrk/_write/...) pulled by unused paths.
+COMPAT="${COMPAT:-/opt/ds2-compat.o}"
+LIBS="${DS2SDK}/lib/libds2a.a ${DS2SDK}/lib/libds2b.a"
+[ -f "$COMPAT" ] && LIBS="$LIBS $COMPAT"   # glibc→newlib shim (present in the image)
+LIBS="$LIBS -lc -lm -lgcc -lnosys"
+
+usage() {
+	echo "Usage: ds2-build -o <name> <src.c|src.S> [more sources...]" >&2
+	exit 2
+}
+
+OUT=""
+SRCS=()
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-o) OUT="${2:-}"; shift 2 || usage ;;
+		-h|--help) usage ;;
+		-*) echo "ds2-build: unknown option '$1'" >&2; usage ;;
+		*) SRCS+=("$1"); shift ;;
+	esac
+done
+[ -n "$OUT" ] || usage
+[ "${#SRCS[@]}" -gt 0 ] || usage
+
+WORK="$(pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+echo ">> Compiling crt0 (start.S)"
+# The crt0 object MUST be named exactly start.o: link.xn references it as
+# `start.o(.text*)`, and ld resolves that by the name passed on the command line.
+"$CC" $CFLAGS $INC -D_ASSEMBLER_ -D__ASSEMBLY__ -o "$TMP/start.o" -c "$STARTS"
+
+OBJS=()
+i=0
+for s in "${SRCS[@]}"; do
+	[ -f "$s" ] || { echo "ds2-build: source not found: $s" >&2; exit 1; }
+	# Unique object name (index-prefixed) so same-basename sources don't collide.
+	o="obj$(printf '%03d' "$i")_$(basename "$s").o"
+	echo ">> Compiling $s"
+	case "$s" in
+		*.S|*.s) "$CC" $CFLAGS $INC -D_ASSEMBLER_ -D__ASSEMBLY__ -o "$TMP/$o" -c "$s" ;;
+		*.cpp|*.cc|*.cxx) "$CC" $CFLAGS $INC -fno-rtti -o "$TMP/$o" -c "$s" ;;
+		*) "$CC" $CFLAGS $INC -o "$TMP/$o" -c "$s" ;;
+	esac
+	OBJS+=("$o")
+	i=$((i + 1))
+done
+
+echo ">> Linking $OUT.elf"
+# Link from inside $TMP so the crt0 object is seen by ld as `start.o` (basename),
+# matching the linker script's `start.o(.text*)` directive.
+( cd "$TMP" && "$CC" -nostdlib -static -T "$LINKS" -o "$OUT.elf" \
+	start.o "${OBJS[@]}" $LIBS )
+
+echo ">> objcopy -> $OUT.bin"
+"$OBJCOPY" -O binary "$TMP/$OUT.elf" "$TMP/$OUT.bin"
+
+echo ">> makeplug -> $OUT.plg"
+# makeplug reads ds2_firmware.dat from its working directory, so run it from
+# the tools dir (where the .dat lives) and hand it absolute paths.
+( cd "$DS2SDK/tools" && ./makeplug "$TMP/$OUT.bin" "$WORK/$OUT.plg" )
+
+cp "$TMP/$OUT.elf" "$WORK/$OUT.elf"
+echo "Built: $WORK/$OUT.plg  (and $WORK/$OUT.elf)"
+echo "Drop $OUT.plg + a matching $OUT.ini into _dstwoplug/ on the microSD."

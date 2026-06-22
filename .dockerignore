@@ -1,0 +1,13 @@
+.git
+.gitignore
+.DS_Store
+**/.DS_Store
+# build artifacts (regenerated inside the image)
+**/*.o
+example/example.elf
+example/example.bin
+example/example.dump
+example/example.sym
+example/example.map
+example/depend
+.claude
